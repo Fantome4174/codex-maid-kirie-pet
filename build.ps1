@@ -9,6 +9,7 @@ Push-Location $Project
 try {
     & $VenvPython -m unittest discover -s tests -v
     & $VenvPython -m PyInstaller --noconfirm --clean --onefile --windowed `
+        --runtime-tmpdir 'D:\CodexPetTemp' `
         --name MaidKiriePet --icon assets\pet.ico `
         --add-data 'assets\maid-kirie.webp;assets' app.py
 }

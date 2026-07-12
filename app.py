@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -127,9 +127,14 @@ def resource_path(relative: str) -> Path:
 
 
 def data_directory() -> Path:
-    root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / APP_NAME
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    preferred = Path(os.environ.get("CODEX_PET_DATA_ROOT", "D:/CodexPetData")) / APP_NAME
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        return preferred
+    except OSError:
+        fallback = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / APP_NAME
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 LOG_PATH = data_directory() / "pet.log"
@@ -194,29 +199,12 @@ def parse_token_usage(record: dict) -> TokenUsage | None:
     info = payload.get("info") or {}
     current = info.get("last_token_usage") or {}
     cumulative = info.get("total_token_usage") or {}
-    limits = payload.get("rate_limits") or {}
-    primary = limits.get("primary") or {}
-    secondary = limits.get("secondary") or {}
 
     def number(mapping: dict, key: str) -> int:
         try:
             return max(0, int(mapping.get(key, 0) or 0))
         except (TypeError, ValueError):
             return 0
-
-    def percent(mapping: dict) -> float | None:
-        try:
-            value = mapping.get("used_percent")
-            return None if value is None else max(0.0, min(100.0, float(value)))
-        except (TypeError, ValueError):
-            return None
-
-    def timestamp(mapping: dict) -> int | None:
-        try:
-            value = mapping.get("resets_at")
-            return None if value is None else int(value)
-        except (TypeError, ValueError):
-            return None
 
     return TokenUsage(
         context_tokens=number(current, "total_tokens"),
@@ -225,10 +213,6 @@ def parse_token_usage(record: dict) -> TokenUsage | None:
         input_tokens=number(current, "input_tokens"),
         output_tokens=number(current, "output_tokens"),
         cached_input_tokens=number(current, "cached_input_tokens"),
-        primary_used_percent=percent(primary),
-        secondary_used_percent=percent(secondary),
-        primary_resets_at=timestamp(primary),
-        secondary_resets_at=timestamp(secondary),
     )
 
 
@@ -259,6 +243,148 @@ def latest_token_usage_from_file(path: Path) -> TokenUsage | None:
     except OSError:
         return None
     return None
+
+
+_OFFICIAL_USAGE_CACHE_LOCK = threading.Lock()
+_OFFICIAL_USAGE_CACHE: tuple[float, TokenUsage] | None = None
+
+
+def _codex_app_server_executable() -> Path | None:
+    npm_root = Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@openai"
+    if npm_root.exists():
+        candidates = sorted(
+            npm_root.glob("**/vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def _wait_json_rpc_response(
+    output: queue.Queue[str], request_id: int, timeout: float
+) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            line = output.get(timeout=min(0.5, deadline - time.monotonic()))
+        except queue.Empty:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("id") == request_id:
+            return message
+    raise TimeoutError(f"Codex app-server request {request_id} timed out")
+
+
+def read_official_codex_usage() -> TokenUsage | None:
+    """Read the same account rate-limit snapshot used by the Codex app."""
+    global _OFFICIAL_USAGE_CACHE
+    with _OFFICIAL_USAGE_CACHE_LOCK:
+        now = time.monotonic()
+        if _OFFICIAL_USAGE_CACHE and now - _OFFICIAL_USAGE_CACHE[0] < 10.0:
+            return _OFFICIAL_USAGE_CACHE[1]
+        executable = _codex_app_server_executable()
+        if executable is None:
+            return None
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
+            [str(executable), "app-server", "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        output: queue.Queue[str] = queue.Queue()
+
+        def read_output() -> None:
+            if process.stdout is None:
+                return
+            for line in process.stdout:
+                output.put(line.rstrip())
+
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+
+        def send(message: dict) -> None:
+            if process.stdin is None:
+                raise RuntimeError("Codex app-server stdin unavailable")
+            process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            process.stdin.flush()
+
+        try:
+            send(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {
+                            "name": "codex-floating-pet",
+                            "version": "1.0.1",
+                        },
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            initialized = _wait_json_rpc_response(output, 1, 10.0)
+            if "error" in initialized:
+                raise RuntimeError(str(initialized["error"]))
+            send({"method": "initialized", "params": {}})
+            send({"id": 2, "method": "account/rateLimits/read", "params": {}})
+            response = _wait_json_rpc_response(output, 2, 15.0)
+            if "error" in response:
+                raise RuntimeError(str(response["error"]))
+            snapshot = (response.get("result") or {}).get("rateLimits") or {}
+            primary = snapshot.get("primary") or {}
+            secondary = snapshot.get("secondary") or {}
+            usage = TokenUsage(
+                context_tokens=0,
+                context_window=0,
+                cumulative_tokens=0,
+                input_tokens=0,
+                output_tokens=0,
+                cached_input_tokens=0,
+                primary_used_percent=float(primary.get("usedPercent", 0)),
+                secondary_used_percent=float(secondary.get("usedPercent", 0)),
+                primary_resets_at=primary.get("resetsAt"),
+                secondary_resets_at=secondary.get("resetsAt"),
+            )
+            _OFFICIAL_USAGE_CACHE = (time.monotonic(), usage)
+            return usage
+        except Exception:
+            logging.exception("Official Codex usage query failed")
+            return None
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+class CodexUsageMonitor(threading.Thread):
+    def __init__(self, events: queue.Queue[tuple[str, object]], stop_event: threading.Event):
+        super().__init__(name="CodexUsageMonitor", daemon=True)
+        self.events = events
+        self.stop_event = stop_event
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            usage = read_official_codex_usage()
+            if usage is not None:
+                self.events.put(("tokens", usage))
+                logging.info(
+                    "Official Codex limits: five_hour=%s weekly=%s",
+                    usage.primary_used_percent,
+                    usage.secondary_used_percent,
+                )
+            self.stop_event.wait(USAGE_REFRESH_SECONDS)
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -690,6 +816,8 @@ class FloatingPet(QWidget):
         self.stop_event = threading.Event()
         self.monitor = CodexSessionMonitor(self.monitor_events, self.stop_event)
         self.monitor.start()
+        self.usage_monitor = CodexUsageMonitor(self.monitor_events, self.stop_event)
+        self.usage_monitor.start()
 
         if self.is_maid:
             maid_animations = self._load_maid_animations()
@@ -721,6 +849,7 @@ class FloatingPet(QWidget):
         self.token_usage: TokenUsage | None = None
         self.token_usage_text = "5H USAGE --"
         self.token_usage_refreshed_at: datetime | None = None
+        self.official_usage_refreshed_at: datetime | None = None
         self.dialogue_model_enabled = ENABLE_QWEN and bool(
             self.config.get("dialogue_model_enabled", False)
         )
@@ -1061,8 +1190,31 @@ class FloatingPet(QWidget):
             self._apply_monitor_state(latest)
 
     def _apply_token_usage(self, usage: TokenUsage) -> None:
+        incoming_has_official_limits = usage.primary_used_percent is not None
+        previous = self.token_usage
+        if previous is not None:
+            if usage.context_window <= 0:
+                usage = replace(
+                    usage,
+                    context_tokens=previous.context_tokens,
+                    context_window=previous.context_window,
+                    cumulative_tokens=previous.cumulative_tokens,
+                    input_tokens=previous.input_tokens,
+                    output_tokens=previous.output_tokens,
+                    cached_input_tokens=previous.cached_input_tokens,
+                )
+            if usage.primary_used_percent is None:
+                usage = replace(
+                    usage,
+                    primary_used_percent=previous.primary_used_percent,
+                    secondary_used_percent=previous.secondary_used_percent,
+                    primary_resets_at=previous.primary_resets_at,
+                    secondary_resets_at=previous.secondary_resets_at,
+                )
         self.token_usage = usage
         self.token_usage_refreshed_at = datetime.now()
+        if incoming_has_official_limits:
+            self.official_usage_refreshed_at = self.token_usage_refreshed_at
         if usage.primary_used_percent is None:
             self.token_usage_text = "5H USAGE --"
         else:
@@ -1092,8 +1244,9 @@ class FloatingPet(QWidget):
             f"本次输入：{usage.input_tokens:,}，输出：{usage.output_tokens:,}\n"
             f"缓存输入：{usage.cached_input_tokens:,}"
         )
-        details += f"\n桌宠刷新时间：{self.token_usage_refreshed_at:%H:%M:%S}"
-        details += "\n额度记录每 30 秒重新读取一次"
+        if self.official_usage_refreshed_at is not None:
+            details += f"\n官方额度刷新：{self.official_usage_refreshed_at:%H:%M:%S}"
+        details += "\n每 30 秒从 Codex 官方本地接口刷新"
         self.setToolTip(details)
         self.update()
 
