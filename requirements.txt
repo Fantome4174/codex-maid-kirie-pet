@@ -1,0 +1,3 @@
+Pillow
+PyInstaller
+PySide6-Essentials
